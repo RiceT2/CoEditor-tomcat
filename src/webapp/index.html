@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>协同编辑器 - 文档协作</title>
+    <link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<div class="container">
+    <header>
+        <h1>协同编辑器</h1>
+        <p class="subtitle">复制当前链接邀请他人编辑同一文档</p>
+    </header>
+
+    <!-- 文档信息区域 -->
+    <div class="document-info">
+        <div class="doc-title">当前文档：<span id="currentDocName">加载中...</span></div>
+        <div class="doc-url">
+            协作链接：<input type="text" id="docUrl" readonly>
+            <button class="btn btn-sm" id="copyUrlBtn">复制链接</button>
+        </div>
+        <div class="doc-actions">
+            <input type="file" id="wordUpload" accept=".docx" style="display: none;">
+            <button class="btn btn-primary" id="uploadBtn">上传Word文档</button>
+            <button class="btn btn-secondary" id="saveBtn">保存文档</button>
+            <button class="btn btn-warning" id="newDocBtn">新建文档</button>
+        </div>
+    </div>
+
+    <div class="editor-container">
+        <textarea id="editor" placeholder="文档加载中..."></textarea>
+
+        <div class="stats">
+            <div>字符数: <span id="charCount">0</span></div>
+            <div>行数: <span id="lineCount">1</span></div>
+            <div>在线用户: <span id="userCount">0</span></div>
+        </div>
+
+        <div class="status-container">
+            <div class="status-dot disconnected" id="statusDot"></div>
+            <div id="status">连接状态: 未连接 <span class="sync-indicator" id="syncIndicator"></span></div>
+        </div>
+
+        <div class="debug-info">
+            <div>调试信息: <span id="debugInfo">初始化中...</span></div>
+        </div>
+    </div>
+</div>
+
+<!-- 引入依赖库 -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.4.2/mammoth.browser.min.js"></script>
+<script>
+    document.addEventListener('DOMContentLoaded', function() {
+        // DOM元素
+        const textarea = document.getElementById('editor');
+        const statusDot = document.getElementById('statusDot');
+        const statusText = document.getElementById('status');
+        const debugInfo = document.getElementById('debugInfo');
+        const charCount = document.getElementById('charCount');
+        const lineCount = document.getElementById('lineCount');
+        const userCount = document.getElementById('userCount');
+        const saveBtn = document.getElementById('saveBtn');
+        const uploadBtn = document.getElementById('uploadBtn');
+        const wordUpload = document.getElementById('wordUpload');
+        const newDocBtn = document.getElementById('newDocBtn');
+        const currentDocName = document.getElementById('currentDocName');
+        const docUrlInput = document.getElementById('docUrl');
+        const copyUrlBtn = document.getElementById('copyUrlBtn');
+
+        // 核心变量
+        let currentDocId = null; // 当前文档ID（从URL获取）
+        let currentDocNameText = "未命名文档";
+        let isBroadcasting = false;
+        let previousValue = "";
+        let ws = null;
+        let isComposing = false;
+        let changeTimer = null;
+
+        // 初始化：从URL获取文档ID
+        function initFromUrl() {
+            return new Promise((resolve) => {
+                const urlParams = new URLSearchParams(window.location.search);
+                currentDocId = urlParams.get('docId');
+
+                // 如果URL没有docId，生成新的文档ID
+                if (!currentDocId) {
+                    // 用Promise链式调用替代await
+                    generateDocId("未命名文档").then(newDocId => {
+                        currentDocId = newDocId;
+                        // 更新URL（不刷新页面）
+                        const newUrl = `${window.location.origin}${window.location.pathname}?docId=${currentDocId}`;
+                        window.history.pushState({}, '', newUrl);
+
+                        // 更新UI
+                        docUrlInput.value = window.location.href;
+                        currentDocName.textContent = currentDocNameText;
+                        resolve(); // 完成初始化
+                    });
+                } else {
+                    // URL已有docId，直接初始化
+                    docUrlInput.value = window.location.href;
+                    currentDocName.textContent = currentDocNameText;
+                    resolve(); // 完成初始化
+                }
+            });
+        }
+
+        // 生成文档ID（MD5 + 前缀，确保唯一性）
+        // 生成文档ID（改用SHA-256，兼容所有现代浏览器）
+        function generateDocId(docName) {
+            return new Promise((resolve) => {
+                try {
+                    const encoder = new TextEncoder();
+                    const data = encoder.encode(docName + Date.now()); // 加入时间戳确保唯一性
+
+                    crypto.subtle.digest('SHA-256', data)
+                        .then(digest => {
+                            const sb = new Uint8Array(digest);
+                            let hex = '';
+                            for (let b of sb) {
+                                hex += b.toString(16).padStart(2, '0');
+                            }
+                            // 取前16位作为文档ID
+                            resolve("doc_" + hex.substring(0, 16));
+                        })
+                        .catch(() => {
+                            // 降级方案：用时间戳+随机数
+                            resolve("doc_" + Date.now() + "_" + Math.floor(Math.random() * 10000));
+                        });
+                } catch (e) {
+                    // 完全不支持crypto的情况，直接用时间戳
+                    resolve("doc_" + Date.now() + "_" + Math.floor(Math.random() * 10000));
+                }
+            });
+        }
+
+        // 更新统计信息
+        function updateStats() {
+            charCount.textContent = textarea.value.length;
+            lineCount.textContent = textarea.value.split('\n').length;
+            // 在线用户数暂时用连接数模拟（实际项目需后端统计）
+            userCount.textContent = ws ? (ws.readyState === WebSocket.OPEN ? "≥1" : "0") : "0";
+        }
+
+        // 连接WebSocket
+        function connectWebSocket() {
+            if (ws) {
+                ws.close();
+            }
+
+            statusDot.className = 'status-dot connecting';
+            statusText.innerHTML = '连接状态: 连接中 <span class="sync-indicator">尝试连接服务器...</span>';
+
+            // 连接WebSocket（路径与后端一致）
+            ws = new WebSocket('ws://' + window.location.host + '/collaborative');
+
+            ws.onopen = function() {
+                console.log('WebSocket连接已建立');
+                statusDot.className = 'status-dot connected';
+                statusText.innerHTML = '连接状态: 已连接 <span class="sync-indicator">同步中...</span>';
+                debugInfo.textContent = '连接已建立，正在加载文档...';
+
+                // 加入当前文档（从URL获取的docId）
+                joinCurrentDocument();
+            };
+
+            ws.onmessage = function(event) {
+                try {
+                    const op = JSON.parse(event.data);
+                    console.log('收到操作:', op);
+
+                    if (op.docId !== currentDocId) return;
+
+                    isBroadcasting = true;
+                    textarea.classList.add('remote-update');
+
+                    // 处理远程插入/删除/替换后，强制同步基准值
+                    if (op.type === 'insert' || op.type === 'delete' || op.type === 'replace') {
+                        // 先应用操作（原有逻辑）
+                        if (op.type === 'insert') applyInsertOperation(op);
+                        else if (op.type === 'delete') applyDeleteOperation(op);
+                        else if (op.type === 'replace') applyReplaceOperation(op);
+
+                        // 关键：同步基准值为当前编辑框内容
+                        previousValue = textarea.value;
+                    } else if (op.type === 'fullDoc' || op.type === 'docContent') {
+                        // 加载完整内容后同步基准值
+                        const newContent = op.text || "";
+                        if (textarea.value !== newContent) {
+                            textarea.value = newContent;
+                            previousValue = newContent;  // 同步基准值
+                        }
+                    }
+
+                    updateStats();
+                    setTimeout(() => {
+                        textarea.classList.remove('remote-update');
+                    }, 500);
+                    isBroadcasting = false;
+                } catch (error) {
+                    console.error('解析消息错误:', error);
+                    isBroadcasting = false;
+                }
+            };
+
+            ws.onclose = function(event) {
+                console.log('WebSocket连接已关闭，代码:', event.code, '原因:', event.reason);
+                statusDot.className = 'status-dot disconnected';
+                statusText.innerHTML = `连接状态: 已断开 <span class="sync-indicator">${event.reason || '未知原因'}</span>`;
+                debugInfo.textContent = `连接已关闭，将在5秒后尝试重连`;
+
+                setTimeout(connectWebSocket, 5000);
+            };
+
+            ws.onerror = function(error) {
+                console.error('WebSocket错误:', error);
+                debugInfo.textContent = `连接错误: ${error.message}`;
+            };
+        }
+
+        // 加入当前文档
+        function joinCurrentDocument() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    type: 'join',
+                    docId: currentDocId
+                }));
+                // 同时请求文档内容（双重保障）
+                ws.send(JSON.stringify({
+                    type: 'getDoc',
+                    docId: currentDocId
+                }));
+            }
+        }
+
+        // 应用插入操作
+        function applyInsertOperation(op) {
+            const value = textarea.value;
+            const position = Math.max(0, Math.min(op.position, value.length));
+            textarea.value = value.substring(0, position) + op.text + value.substring(position);
+            debugInfo.textContent = `收到插入: 位置 ${position} 内容 "${op.text}"`;
+            adjustCursorAfterInsert(position, op.text.length);
+        }
+
+        // 应用删除操作
+        function applyDeleteOperation(op) {
+            const value = textarea.value;
+            const position = Math.max(0, Math.min(op.position, value.length));
+            const length = Math.min(op.length, value.length - position);
+            textarea.value = value.substring(0, position) + value.substring(position + length);
+            debugInfo.textContent = `收到删除: 位置 ${position} 长度 ${length}`;
+            adjustCursorAfterDelete(position, length);
+        }
+
+        // 应用替换操作
+        function applyReplaceOperation(op) {
+            const value = textarea.value;
+            const position = Math.max(0, Math.min(op.position, value.length));
+            const oldLength = Math.min(op.length, value.length - position);
+            const newText = op.text || '';
+
+            textarea.value = value.substring(0, position) + newText + value.substring(position + oldLength);
+            debugInfo.textContent = `收到替换: 位置 ${position} 长度 ${oldLength}`;
+            adjustCursorAfterReplace(position, oldLength, newText.length);
+        }
+
+        // 光标调整函数
+        function adjustCursorAfterInsert(insertPosition, insertLength) {
+            const cursorPos = textarea.selectionStart;
+            if (cursorPos >= insertPosition) {
+                textarea.selectionStart = cursorPos + insertLength;
+                textarea.selectionEnd = textarea.selectionStart;
+            }
+        }
+
+        function adjustCursorAfterDelete(deletePosition, deleteLength) {
+            const cursorPos = textarea.selectionStart;
+            if (cursorPos >= deletePosition) {
+                textarea.selectionStart = Math.max(deletePosition, cursorPos - deleteLength);
+                textarea.selectionEnd = textarea.selectionStart;
+            }
+        }
+
+        function adjustCursorAfterReplace(replacePosition, oldLength, newLength) {
+            const cursorPos = textarea.selectionStart;
+            if (cursorPos >= replacePosition) {
+                const adjust = newLength - oldLength;
+                textarea.selectionStart = Math.max(replacePosition, cursorPos + adjust);
+                textarea.selectionEnd = textarea.selectionStart;
+            }
+        }
+
+        // 检测并发送变化
+        function checkAndSendChanges() {
+            const currentValue = textarea.value;
+            const prevValue = previousValue;
+
+            if (currentValue === prevValue) return;
+
+            // 找到首次差异的位置（开始索引）
+            let start = 0;
+            while (start < prevValue.length && start < currentValue.length &&
+            prevValue.charAt(start) === currentValue.charAt(start)) {
+                start++;
+            }
+
+            // 找到末尾差异的位置（结束索引）
+            let prevEnd = prevValue.length;
+            let currEnd = currentValue.length;
+            while (prevEnd > start && currEnd > start &&
+            prevValue.charAt(prevEnd - 1) === currentValue.charAt(currEnd - 1)) {
+                prevEnd--;
+                currEnd--;
+            }
+
+            // 计算差异内容
+            const deleted = prevValue.substring(start, prevEnd);
+            const inserted = currentValue.substring(start, currEnd);
+
+            // 发送对应的操作
+            if (inserted.length > 0 && deleted.length === 0) {
+                // 纯插入操作
+                sendOperation({
+                    type: 'insert',
+                    docId: currentDocId,
+                    position: start,
+                    text: inserted,  // 仅发送新增的内容
+                    length: 0
+                });
+                debugInfo.textContent = `发送插入: 位置 ${start} 内容 "${inserted}"`;
+            } else if (deleted.length > 0 && inserted.length === 0) {
+                // 纯删除操作
+                sendOperation({
+                    type: 'delete',
+                    docId: currentDocId,
+                    position: start,
+                    text: '',
+                    length: deleted.length  // 仅删除差异部分
+                });
+                debugInfo.textContent = `发送删除: 位置 ${start} 长度 ${deleted.length}`;
+            } else if (deleted.length > 0 && inserted.length > 0) {
+                // 替换操作（先删后增）
+                sendOperation({
+                    type: 'replace',
+                    docId: currentDocId,
+                    position: start,
+                    text: inserted,
+                    length: deleted.length
+                });
+                debugInfo.textContent = `发送替换: 位置 ${start} 替换 "${deleted}" 为 "${inserted}"`;
+            }
+
+            // 同步基准值，避免重复计算
+            previousValue = currentValue;
+            updateStats();
+        }
+
+        // 发送操作
+        function sendOperation(op) {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                const message = JSON.stringify(op);
+                console.log('发送操作:', op);
+                ws.send(message);
+            }
+        }
+
+        // 保存文档
+        function saveCurrentDocument() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    type: 'save',
+                    docId: currentDocId,
+                    text: textarea.value,
+                    docName: currentDocNameText
+                }));
+                debugInfo.textContent = '正在保存文档...';
+            }
+        }
+
+        // 处理Word文档上传
+        // 修复后（Promise链式调用）
+        function handleWordUpload(event) {
+            const file = event.target.files[0];
+            if (!file || !file.name.endsWith('.docx')) {
+                alert('请上传.docx格式的Word文档');
+                return;
+            }
+
+            const reader = new FileReader();
+            reader.onload = function(event) {
+                mammoth.convertToHtml({ arrayBuffer: event.target.result })
+                    .then(result => {
+                        const textContent = new DOMParser()
+                            .parseFromString(result.value, 'text/html')
+                            .body.textContent.trim() || '';
+
+                        currentDocNameText = file.name.replace('.docx', '');
+                        currentDocName.textContent = currentDocNameText;
+
+                        isBroadcasting = true;
+                        textarea.value = textContent;
+                        previousValue = textContent;
+                        updateStats();
+                        isBroadcasting = false;
+
+                        if (ws && ws.readyState === WebSocket.OPEN) {
+                            ws.send(JSON.stringify({
+                                type: 'createDoc',
+                                docId: currentDocId,
+                                docName: currentDocNameText,
+                                text: textContent
+                            }));
+                            saveCurrentDocument();
+                        }
+
+                        debugInfo.textContent = `Word文档解析成功（${textContent.length} 字符）`;
+                    })
+                    .catch(error => {
+                        console.error('解析Word失败:', error);
+                        alert('解析文档失败: ' + error.message);
+                    });
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        // 新建文档
+        function createNewDocument() {
+            const docName = prompt('请输入新文档名称:');
+            if (!docName || !docName.trim()) return;
+
+            // 用Promise.then替代await
+            generateDocId(docName).then(newDocId => {
+                const newUrl = `${window.location.origin}${window.location.pathname}?docId=${newDocId}`;
+                window.history.pushState({}, '', newUrl);
+
+                currentDocId = newDocId;
+                currentDocNameText = docName;
+                currentDocName.textContent = docName;
+                docUrlInput.value = newUrl;
+
+                isBroadcasting = true;
+                textarea.value = "";
+                previousValue = "";
+                updateStats();
+                isBroadcasting = false;
+
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({
+                        type: 'createDoc',
+                        docId: newDocId,
+                        docName: docName,
+                        text: ""
+                    }));
+                    joinCurrentDocument();
+                }
+
+                debugInfo.textContent = `已创建新文档: ${docName}`;
+            });
+        }
+
+        // 复制协作链接
+        function copyDocUrl() {
+            docUrlInput.select();
+            document.execCommand('copy');
+            debugInfo.textContent = '协作链接已复制到剪贴板！';
+            setTimeout(() => {
+                debugInfo.textContent = `当前文档: ${currentDocNameText}`;
+            }, 2000);
+        }
+
+        // 事件监听
+        function bindEvents() {
+            // 编辑器事件
+            textarea.addEventListener('compositionstart', function() {
+                isComposing = true;
+            });
+
+            textarea.addEventListener('compositionend', function() {
+                isComposing = false;
+                clearTimeout(changeTimer);
+                changeTimer = setTimeout(checkAndSendChanges, 100);
+            });
+
+            textarea.addEventListener('input', function() {
+                if (isComposing || isBroadcasting) return;
+
+                clearTimeout(changeTimer);
+                changeTimer = setTimeout(checkAndSendChanges, 50);
+            });
+
+            // 按钮事件
+            saveBtn.addEventListener('click', saveCurrentDocument);
+            uploadBtn.addEventListener('click', () => wordUpload.click());
+            wordUpload.addEventListener('change', handleWordUpload);
+            newDocBtn.addEventListener('click', createNewDocument);
+            copyUrlBtn.addEventListener('click', copyDocUrl);
+
+            // 窗口关闭前保存文档
+            window.addEventListener('beforeunload', function() {
+                saveCurrentDocument();
+            });
+        }
+
+        // 初始化流程（用Promise.then替代await）
+        initFromUrl().then(() => {
+            bindEvents();
+            connectWebSocket();
+            updateStats();
+        });
+    });
+</script>
+</body>
+</html>
